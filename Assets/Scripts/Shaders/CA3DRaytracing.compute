@@ -1,0 +1,310 @@
+#pragma kernel CSMain
+
+#define EPS 0.01
+#define MAX_RAY_STEPS 512
+#define MAX_RAY_STEPS_INSIDE_VOXEL 16
+#define PI 3.14159265
+#define MAX_DISTANCE 50
+#define AMBIENT_OCCLUSION_STRENGTH 0.01
+#define AMBIENT_OCCLUSION_COLOR_DELTA float3(0.8, 0.8, 0.8)
+
+// #define GLOW_ENABLED
+#define GLOW_SHARPNESS 4.0
+#define GLOW_COLOR_DELTA float3(-0.2, 0.5, -0.2)
+
+#define BACKGROUND_COLOR float3(0.5, 0.5, 0.0)
+
+// #define SHADOWS_ENABLED
+#define SHADOW_SHARPNESS 16.0
+#define SHADOW_DARKNESS 0.8
+
+#define SPECULAR_HIGHLIGHT 40
+#define LIGHT_COLOR float3(1.0, 0.9, 0.6)
+#define EXPOSURE 1.0
+
+#define NEIGHBOR_SEARCH_RANGE 1
+
+RWTexture2D<float4> Result;
+float4x4 _CameraToWorld;
+float4x4 _CameraInverseProjection;
+float4x4 _CA3DWorldToLocal;
+float4 _DirectionalLight;
+int _GridSize;
+float _CellSize;
+float _NormalizedTimeSinceLastStep;
+Texture3D<int> _PreviousCellStatesTexture;
+Texture3D<int> _CellStatesTexture;
+
+struct Ray
+{
+    float3 origin;
+    float3 direction;
+};
+
+Ray CreateRay(float3 origin, float3 direction)
+{
+    Ray ray;
+    ray.origin = origin;
+    ray.direction = direction;
+    return ray;
+}
+
+Ray CreateCameraRay(float2 uv)
+{
+    float3 origin = mul(_CameraToWorld, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+    float3 direction = mul(_CameraInverseProjection, float4(uv, 0.0, 1.0)).xyz;
+
+    direction = mul(_CameraToWorld, float4(direction, 0.0)).xyz;
+    direction = normalize(direction);
+
+    return CreateRay(origin, direction);
+}
+
+struct RayHit
+{
+    float3 position;
+    float distance;
+    float minDist;
+    float3 normal;
+    float3 albedo;
+    float stepsInsideVoxels;
+};
+
+RayHit CreateRayHit()
+{
+    RayHit hit;
+    hit.position = float3(0.0, 0.0, 0.0);
+    hit.distance = 1.#INF;
+    hit.minDist = 1.0;
+    hit.normal = float3(0.0, 0.0, 0.0);
+    hit.albedo = float3(0.0, 0.0, 0.0);
+    hit.stepsInsideVoxels = 0.0;
+    return hit;
+}
+
+float RayBoundingBoxDistance(Ray ray, float3 boxMin, float3 boxMax)
+{
+    float3 rayInvDir = 1.0 / ray.direction;
+    float3 tMin = (boxMin - ray.origin) * rayInvDir;
+    float3 tMax = (boxMax - ray.origin) * rayInvDir;
+    float3 t1 = min(tMin, tMax);
+    float3 t2 = max(tMin, tMax);
+    float dstFar = min(min(t2.x, t2.y), t2.z);
+    float dstNear = max(max(t1.x, t1.y), t1.z);
+    bool didHit = dstFar >= dstNear && dstFar > 0;
+    return didHit ? dstNear : 1.#INF;
+}
+
+float SphereSDF(float3 pos, float3 center, float r)
+{
+    return length(pos - center) - r;
+}
+
+float SmoothMin( float a, float b, float k )
+{
+    float h = clamp( 0.5+0.5*(b-a)/k, 0.0, 1.0 );
+    float blendDst = lerp( b, a, h ) - k*h*(1.0-h);
+    return blendDst;
+}
+
+bool HasVoxelObject(int3 pos)
+{
+    bool result = false;
+    if(pos.x >= 0 && pos.x < _GridSize && pos.y >= 0 && pos.y < _GridSize && pos.z >= 0 && pos.z < _GridSize)
+    {
+        result = _CellStatesTexture[pos.xyz] == 1 || _PreviousCellStatesTexture[pos.xyz] == 1;
+    }
+    return result;
+}
+
+bool HasNeighborVoxelObject(int3 pos)
+{
+    for(int i=-NEIGHBOR_SEARCH_RANGE; i<=NEIGHBOR_SEARCH_RANGE; ++i)
+    {
+        for(int j=-NEIGHBOR_SEARCH_RANGE; j<=NEIGHBOR_SEARCH_RANGE; ++j)
+        {
+            for(int k=-NEIGHBOR_SEARCH_RANGE; k<=NEIGHBOR_SEARCH_RANGE; ++k)
+            {
+                if(HasVoxelObject(pos + int3(i, j, k))) return true;
+            }
+        }
+    }
+    return false;
+}
+
+float SceneSDF(float3 pos, int3 voxelPos)
+{
+    float minDist = 80;
+    for(int i=-NEIGHBOR_SEARCH_RANGE; i<=NEIGHBOR_SEARCH_RANGE; ++i)
+    {
+        for(int j=-NEIGHBOR_SEARCH_RANGE; j<=NEIGHBOR_SEARCH_RANGE; ++j)
+        {
+            for(int k=-NEIGHBOR_SEARCH_RANGE; k<=NEIGHBOR_SEARCH_RANGE; ++k)
+            {
+                int3 offset = int3(i, j, k);
+                int3 targetVoxelPos = voxelPos + offset;
+                if(HasVoxelObject(targetVoxelPos) == false) continue;
+                float lerpedCellState = lerp(_PreviousCellStatesTexture[targetVoxelPos.xyz] == 1, _CellStatesTexture[targetVoxelPos.xyz] == 1, _NormalizedTimeSinceLastStep);
+                float r = lerpedCellState * 0.5;
+                float blendStrength = max(0.85 * lerpedCellState, 0.0001); // EPS など十分小さい値を下限に
+                float dist = SphereSDF(pos, offset, r);
+                minDist = SmoothMin(minDist, dist, blendStrength);
+            }
+        }
+    }
+    return minDist * _CellSize;
+}
+
+float3 GetNormal(float3 pos, int3 voxelPos)
+{
+	float3 k = float3(1.0, -1.0, 0.0);
+    float e = EPS * _CellSize;
+	return normalize(k.xyy*SceneSDF(pos + (k.xyyz*e).xyz, voxelPos) +
+					 k.yyx*SceneSDF(pos + (k.yyxz*e).xyz, voxelPos) +
+					 k.yxy*SceneSDF(pos + (k.yxyz*e).xyz, voxelPos) +
+					 k.xxx*SceneSDF(pos + (k.xxxz*e).xyz, voxelPos));
+}
+
+RayHit Trace(Ray ray, int3 voxelPos, float sharpness)
+{    
+    RayHit bestHit = CreateRayHit();
+
+    float3 currentPos = ray.origin;
+    float dist, totalDist = 0.0;
+    float steps = 0.0;
+    for(steps = 0; steps < MAX_RAY_STEPS_INSIDE_VOXEL; steps += 1.0)
+    {
+        dist = SceneSDF(currentPos, voxelPos);
+        if(dist < EPS * _CellSize)
+        {
+            bestHit.position = currentPos;
+            bestHit.distance = totalDist;
+            bestHit.normal = GetNormal(currentPos, voxelPos);
+            bestHit.albedo = float3(voxelPos) / _GridSize;
+            steps += 1.0 / (EPS * _CellSize) * dist;
+            break;
+        }
+        else if(totalDist > MAX_DISTANCE)
+        {
+            break;
+        }
+        totalDist += dist;
+        currentPos = ray.origin + totalDist * ray.direction;
+        bestHit.minDist = min(bestHit.minDist, 1.0 / totalDist * dist * sharpness);
+    }
+    bestHit.stepsInsideVoxels = steps;
+    return bestHit;
+}
+
+RayHit VoxelTrace(Ray ray, float sharpness)
+{
+    RayHit bestHit = CreateRayHit();
+    float boundingBoxDist = RayBoundingBoxDistance(ray, 0.0 - EPS - 3, _GridSize + EPS + 3);
+    if(boundingBoxDist >= MAX_DISTANCE) return bestHit;
+    else if (boundingBoxDist > 0) ray.origin += ray.direction * boundingBoxDist;
+
+    int3 voxelPos = floor(ray.origin);
+    int3 rayStep = sign(ray.direction);
+    float3 deltaDist = 1.0 / abs(ray.direction);
+    float3 sideDist = (rayStep * (voxelPos - ray.origin) + (rayStep * 0.5) + 0.5) * deltaDist;
+    int3 currentVoxelPos = voxelPos;
+    bool3 mask;
+    float hitT = 0.0;
+    float stepsInsideVoxels = 0.0;
+    float minD = 1.0;
+    for(int i=0; i<MAX_RAY_STEPS; ++i)
+    {
+        if(HasVoxelObject(currentVoxelPos))
+        {
+            float3 pr = currentVoxelPos + 0.5 - ray.origin;
+            float3 minDist = (pr-rayStep*0.5) / ray.direction;
+            float mm = max(minDist.x, max(minDist.y, minDist.z));
+            float3 o = -pr + ray.direction * mm;
+            Ray newRay = CreateRay(o, ray.direction);
+            RayHit hit =  Trace(newRay, currentVoxelPos, sharpness);
+            stepsInsideVoxels += hit.stepsInsideVoxels;
+            minD = min(minD, hit.minDist);
+            bestHit.minDist = minD;
+            if(hit.distance < MAX_DISTANCE)
+            {
+                hit.stepsInsideVoxels = stepsInsideVoxels;
+                bestHit = hit;
+                break;
+            }
+            // bestHit.distance = hitT;
+            // bestHit.normal = mask;
+            // bestHit.position = ray.origin + ray.direction * hitT;
+            // return bestHit;
+        }
+        mask = step(sideDist.xyz, sideDist.yzx) * step(sideDist.xyz, sideDist.zxy);
+        hitT = mask.x ? sideDist.x : mask.y ? sideDist.y : sideDist.z;
+        sideDist += mask * deltaDist;
+        currentVoxelPos += mask * rayStep;
+    }
+    return bestHit;
+}
+
+float3 Shade(inout Ray ray, RayHit hit)
+{
+    float3 color = float3(0.0, 0.0, 0.0);
+    if(hit.distance < MAX_DISTANCE)
+    {
+        float k = 1.0;
+        float3 reflected = reflect(ray.direction, hit.normal);
+        float3 albedo = hit.albedo;
+
+        // 影
+        #ifdef SHADOWS_ENABLED
+            Ray shadowRay = CreateRay(hit.position + hit.normal * EPS * _CellSize, -1.0 * _DirectionalLight.xyz);
+            RayHit shadowHit = VoxelTrace(shadowRay, SHADOW_SHARPNESS);
+            k = shadowHit.minDist * min(shadowHit.distance, 1.0);
+        #endif
+
+        // スペキュラー
+        #if SPECULAR_HIGHLIGHT > 0
+            float specular = max(dot(reflected, -1.0 * _DirectionalLight.xyz) * _CellSize, 0.0);
+            specular = pow(specular, SPECULAR_HIGHLIGHT);
+            color += specular * LIGHT_COLOR * k;
+        #endif
+
+        // ディフューズ
+        k = min(k, SHADOW_DARKNESS * 0.5 * (dot(hit.normal, -1.0 * _DirectionalLight.xyz) - 1.0) + 1.0);
+        
+        // 影の調整
+        k = max(k, 1 - SHADOW_DARKNESS);
+
+        color += albedo * LIGHT_COLOR * k;
+
+        // アンビエントオクルージョン
+        float ao = (1.0 / MAX_RAY_STEPS) * min(MAX_RAY_STEPS, hit.stepsInsideVoxels) * AMBIENT_OCCLUSION_STRENGTH;
+        color += ao * AMBIENT_OCCLUSION_COLOR_DELTA;
+    }
+    else
+    {
+        color += BACKGROUND_COLOR;
+
+        #ifdef GLOW_ENABLED
+            color += (1.0 - hit.minDist) * (1.0 - hit.minDist) * GLOW_COLOR_DELTA;
+        #endif
+    }
+    color = saturate(color * EXPOSURE);
+    return color;
+}
+
+[numthreads(8,8,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint width, height;
+    Result.GetDimensions(width, height);
+    float3 result = 0.0;
+    RayHit hit = CreateRayHit();
+    float2 uv = float2(id.xy / float2(width, height) * 2.0 - 1.0);
+    Ray cameraRay = CreateCameraRay(uv);
+    cameraRay.origin = mul(_CA3DWorldToLocal, float4(cameraRay.origin, 1.0)).xyz;
+    cameraRay.direction = mul(_CA3DWorldToLocal, float4(cameraRay.direction, 0.0)).xyz;
+    cameraRay.origin += _GridSize * 0.5;
+    hit = VoxelTrace(cameraRay, GLOW_SHARPNESS);
+    result = Shade(cameraRay, hit);
+    Result[id.xy] = float4(result, 1.0);
+}

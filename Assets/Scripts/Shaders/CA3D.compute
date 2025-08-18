@@ -1,0 +1,175 @@
+#pragma kernel InitializeCellStates
+#pragma kernel Step
+#pragma kernel EditCellStates
+
+#define NUM_THREAD_X 8
+#define NUM_THREAD_Y 8
+#define NUM_THREAD_Z 8
+
+RWTexture3D<int> _PreviousCellStatesTexture;
+RWTexture3D<int> _CellStatesTexture;
+
+int _InitialStateShape;
+float _InitialStateShapeDensity;
+int _InitialStateShapeSize;
+
+int _SurviveRule;
+int _BornRule;
+int _StateCounts;
+bool _IsMooreNeighborhood;
+int _GridSize;
+int _Frame;
+bool _IsWrapped;
+
+float _BrushRadius;
+float3 _BrushPosition;
+int _BrushStateValue;
+
+float RandomValue(inout uint state)
+{
+    state = state * 747796405 + 2891336453;
+    uint result = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
+    result = (result >> 22) ^ result;
+    return result / 4294967295.0;
+}
+
+int CalcNeighborCounts(uint3 id)
+{
+    int neighborCounts = 0;
+    if(_IsWrapped)
+    {
+        if(_IsMooreNeighborhood)
+        {
+            for(int x = -1; x <= 1; ++x)
+            {
+                for(int y = -1; y <= 1; ++y)
+                {
+                    for(int z = -1; z <= 1; ++z)
+                    {
+                        uint3 pos = uint3((id.x + x + _GridSize) % _GridSize, (id.y + y + _GridSize) % _GridSize, (id.z + z + _GridSize) % _GridSize);
+                        neighborCounts += _PreviousCellStatesTexture[pos.xyz] == 1;
+                    }
+                }
+            }
+    
+            neighborCounts -= _PreviousCellStatesTexture[id.xyz] == 1;
+        }
+        else
+        {
+            for(int i = 0; i < 3; ++i)
+            {
+                for(int j = -1; j <= 1; j+=2)
+                {
+                    uint3 pos;
+                    if(i == 0)      pos = uint3((id.x + j + _GridSize) % _GridSize, id.y, id.z);
+                    else if(i == 1) pos = uint3(id.x, (id.y + j + _GridSize) % _GridSize, id.z);
+                    else            pos = uint3(id.x, id.y, (id.z + j + _GridSize) % _GridSize);
+                    neighborCounts += _PreviousCellStatesTexture[pos.xyz] == 1;
+                }
+            }
+        }
+    }
+    else
+    {
+        if(_IsMooreNeighborhood)
+        {
+            for(int x = -1; x <= 1; ++x)
+            {
+                for(int y = -1; y <= 1; ++y)
+                {
+                    for(int z = -1; z <= 1; ++z)
+                    {
+                        uint3 pos = uint3(id.x + x, id.y + y, id.z + z);
+                        neighborCounts += _PreviousCellStatesTexture[pos.xyz] == 1;
+                    }
+                }
+            }
+
+            neighborCounts -= _PreviousCellStatesTexture[id.xyz] == 1;
+        }
+        else
+        {
+            for(int i = 0; i < 3; ++i)
+            {
+                for(int j = -1; j <= 1; j+=2)
+                {
+                    uint3 pos;
+                    if(i == 0)      pos = uint3(id.x + j, id.y, id.z);
+                    else if(i == 1) pos = uint3(id.x, id.y + j, id.z);
+                    else            pos = uint3(id.x, id.y, id.z + j);
+                    neighborCounts += _PreviousCellStatesTexture[pos.xyz] == 1;
+                }
+            }
+        }
+
+    }
+    return neighborCounts;
+}
+
+float SphereDistance(float3 p, float s)
+{
+  return length(p)-s;
+}
+
+float BoxDistance(float3 p, float b)
+{
+  float3 q = abs(p) - b;
+  return length(max(q,0.0)) + min(max(q.x,max(q.y,q.z)),0.0);
+}
+
+[numthreads(NUM_THREAD_X, NUM_THREAD_Y, NUM_THREAD_Z)]
+void InitializeCellStates(uint3 id : SV_DispatchThreadID)
+{
+    uint randomState = id.x + id.y * _GridSize + id.z * _GridSize * _GridSize + _Frame * _GridSize * _GridSize * _GridSize;
+    float rand = RandomValue(randomState);
+    int cellState = 0;
+    if(rand < _InitialStateShapeDensity)
+    {
+        if(_InitialStateShape == 0)
+        {
+            if(SphereDistance(id - _GridSize*0.5, _InitialStateShapeSize * 0.5) < 0.0)
+            {
+                cellState = 1;
+            }
+        }
+        else
+        {
+            if(BoxDistance(id - _GridSize * 0.5, _InitialStateShapeSize * 0.5) < 0.0)
+            {
+                cellState = 1;
+            }
+        }
+    }
+    _CellStatesTexture[id.xyz] = cellState;
+}
+
+[numthreads(NUM_THREAD_X, NUM_THREAD_Y, NUM_THREAD_Z)]
+void Step (uint3 id : SV_DispatchThreadID)
+{
+    int neighborCounts = CalcNeighborCounts(id);
+    int previousState = _PreviousCellStatesTexture[id.xyz];
+    if(previousState == 0)
+    {
+        if((1 << neighborCounts) & _BornRule) _CellStatesTexture[id.xyz] = 1;
+    }
+    else if(previousState == 1)
+    {
+        if((1 << neighborCounts) & _SurviveRule) _CellStatesTexture[id.xyz] = 1;
+        else _CellStatesTexture[id.xyz] = _StateCounts == 2 ? 0 : 2;
+    }
+    else
+    {
+        if(previousState < _StateCounts - 1) _CellStatesTexture[id.xyz] = previousState + 1;
+        else _CellStatesTexture[id.xyz] = 0;
+    }
+}
+
+[numthreads(NUM_THREAD_X, NUM_THREAD_Y, NUM_THREAD_Z)]
+void EditCellStates (uint3 id : SV_DispatchThreadID)
+{
+    if(SphereDistance(id - _BrushPosition, _BrushRadius * 0.5) < 0)
+    {
+        _PreviousCellStatesTexture[id.xyz] = _BrushStateValue;
+        _CellStatesTexture[id.xyz] = _BrushStateValue;
+    }
+}
