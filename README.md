@@ -1,6 +1,5 @@
-# CA3D
 3次元のセル・オートマトンを有機的に描画するツールのUnityプロジェクトです。バージョンはUnity 6000.0.32f1です。
-<br />
+## 3DCellularAutomata
 セル・オートマトンのアルゴリズムは[Softology's Blog](https://softologyblog.wordpress.com/2019/12/28/3d-cellular-automata-3/)を参考にしています。
 <br />
 <br />
